@@ -1,0 +1,129 @@
+// =============================================================================
+// 模块名：frame_capture_ctrl
+// 功能：  图像帧冻结控制器
+//         按下 capture_req 后等待当前帧写完再冻结写使能，
+//         实现"拍照"效果；再次按下恢复实时显示。
+//
+// 端口说明
+//   clk_50m       — 系统时钟 50 MHz（与顶层 clk 一致）
+//   rst_n         — 低电平复位
+//   capture_req   — 来自消抖模块的脉冲（按下快照键时产生一个时钟高脉冲）
+//   cmos_vsync_end— 摄像头每帧结束信号（高脉冲，宽度 1 个 clk_cmos 时钟）
+//                   ★ 需要在顶层将 cmos_vsync_end 从 cmos_pclk 域同步到 50 MHz 域后接入
+//   display_mode  — 0=实时画面  1=冻结画面  2=实时Sobel（保留）
+//   freeze_wren   — 1=允许写 RAM（正常采集），0=禁止写 RAM（冻结）
+// =============================================================================
+
+module frame_capture_ctrl (
+    input  wire       clk_50m,
+    input  wire       rst_n,
+
+    // 按键输入（已消抖，单脉冲）
+    input  wire       capture_req,       // KEY1：拍照 / 恢复
+    input  wire       mode_req,          // KEY0：切换 Sobel（保持原有功能）
+
+    // 来自摄像头域的帧边界信号（需先同步到 50 MHz）
+    input  wire       vsync_end_50m,     // 帧结束脉冲，已同步到 50MHz
+
+    // 输出
+    output reg  [1:0] display_mode,      // 00=实时彩色 01=冻结彩色 10=实时Sobel
+    output reg        freeze_wren        // 0=冻结(停写) 1=允许写
+);
+
+    // -------------------------------------------------------------------------
+    // 状态定义
+    // -------------------------------------------------------------------------
+    localparam LIVE    = 2'd0;   // 正常采集 + 实时显示
+    localparam FREEZE  = 2'd1;   // 收到拍照请求，等待当前帧写完
+    localparam HOLD    = 2'd2;   // 帧已冻结，显示静止画面
+    localparam RESUME  = 2'd3;   // 恢复请求，等待下一帧开头再开写
+
+    reg [1:0] state;
+
+    // -------------------------------------------------------------------------
+    // 主状态机
+    // -------------------------------------------------------------------------
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            state        <= LIVE;
+            freeze_wren  <= 1'b1;
+            display_mode <= 2'd0;
+        end
+        else begin
+            case (state)
+
+                // ----------------------------------------------------------
+                // LIVE：正常写 RAM，显示实时画面
+                //   收到拍照请求 → 进入 FREEZE 等待帧尾
+                // ----------------------------------------------------------
+                LIVE: begin
+                    freeze_wren <= 1'b1;
+                    // display_mode 由 mode_req 切换（0或2），不在此强制置0
+                    if (capture_req) begin
+                        state <= FREEZE;
+                    end
+                end
+
+                // ----------------------------------------------------------
+                // FREEZE：继续写当前帧，等帧写完（vsync_end）再停写
+                //   目的：保证 RAM 里存的是完整的一帧，避免画面被截断
+                // ----------------------------------------------------------
+                FREEZE: begin
+                    freeze_wren <= 1'b1;        // 继续写，不要截断当前帧
+                    if (vsync_end_50m) begin
+                        freeze_wren  <= 1'b0;   // 帧写完，立刻停写
+                        display_mode <= 2'd1;   // 切换到冻结显示
+                        state        <= HOLD;
+                    end
+                end
+
+                // ----------------------------------------------------------
+                // HOLD：RAM 停写，VGA 反复读同一帧内容
+                //   收到拍照请求 → 恢复实时
+                // ----------------------------------------------------------
+                HOLD: begin
+                    freeze_wren <= 1'b0;
+                    if (capture_req) begin
+                        state <= RESUME;
+                    end
+                end
+
+                // ----------------------------------------------------------
+                // RESUME：等下一个 vsync_end（帧边界）再重新开写
+                //   避免从帧中间恢复导致地址不对齐造成撕裂
+                // ----------------------------------------------------------
+                RESUME: begin
+                    freeze_wren <= 1'b0;        // 还未开写
+                    if (vsync_end_50m) begin
+                        freeze_wren  <= 1'b1;
+                        // 恢复到按下 KEY0 之前的模式（0 或 2）
+                        // 简化处理：直接回实时彩色
+                        display_mode <= 2'd0;
+                        state        <= LIVE;
+                    end
+                end
+
+                default: begin
+                    state        <= LIVE;
+                    freeze_wren  <= 1'b1;
+                    display_mode <= 2'd0;
+                end
+
+            endcase
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // KEY0：在 LIVE / RESUME 状态下切换 Sobel（保持原有行为）
+    // -------------------------------------------------------------------------
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            // display_mode 已在上方 always 块中初始化，此处不重复
+        end
+        else if (mode_req && (state == LIVE || state == RESUME)) begin
+            // 在实时模式下，0 ↔ 2 互相切换
+            display_mode <= (display_mode == 2'd0) ? 2'd2 : 2'd0;
+        end
+    end
+
+endmodule
